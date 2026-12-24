@@ -24,41 +24,63 @@ const waClient = new WAClient({
 
 // "Mock" d'un serveur HTTP pour que Render sache que notre "Web Service" tourne
 const http = require('http');
+const crypto = require('crypto');
+const QRCode = require('qrcode');
 
 let latestQrData = '';
 
-http.createServer((req, res) => {
-    if (req.url === '/qr') {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        if (latestQrData) {
-            // Afficher le QR code avec une image générée dynamiquement à partir des données SVG ou data URI si possible, 
-            // mais on va plutôt utiliser une API publique pour générer l'image depuis le texte
-            res.end(`
-                <html>
-                    <body style="display:flex; justify-content:center; align-items:center; height:100vh; background-color:#222; color:white; font-family:sans-serif;">
-                        <div style="text-align:center;">
-                            <h2>Scanner le QR Code</h2>
-                            <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(latestQrData)}" alt="QR Code" />
-                            <p>Actualisez la page si le QR code expire.</p>
-                        </div>
-                    </body>
-                </html>
-            `);
-        } else {
-            res.end(`
-                <html>
-                    <body style="display:flex; justify-content:center; align-items:center; height:100vh; background-color:#222; color:white; font-family:sans-serif;">
-                        <h2>Pas de QR code pour le moment. Soit le bot est déjà connecté, soit il charge...</h2>
-                    </body>
-                </html>
-            `);
-        }
-    } else {
+// La page /qr permet de lier un compte WhatsApp : elle exige un code d'accès
+const QR_ACCESS_TOKEN = process.env.QR_ACCESS_TOKEN || '';
+
+function hasQrAccess(url) {
+    const given = Buffer.from(url.searchParams.get('token') || '');
+    const expected = Buffer.from(QR_ACCESS_TOKEN);
+    return expected.length > 0 && given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+const qrPage = body => `
+    <html>
+        <body style="display:flex; justify-content:center; align-items:center; height:100vh; background-color:#222; color:white; font-family:sans-serif;">
+            <div style="text-align:center;">${body}</div>
+        </body>
+    </html>
+`;
+
+http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname !== '/qr') {
         res.writeHead(200);
-        res.end('Bot is running. Go to /qr to scan WhatsApp code.');
+        res.end('Bot is running.');
+        return;
+    }
+    if (!hasQrAccess(url)) {
+        res.writeHead(403);
+        res.end('Accès refusé');
+        return;
+    }
+
+    const headers = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
+    if (!latestQrData) {
+        res.writeHead(200, headers);
+        res.end(qrPage('<h2>Pas de QR code pour le moment. Soit le bot est déjà connecté, soit il charge...</h2>'));
+        return;
+    }
+    try {
+        // QR code généré ici : il n'est jamais envoyé à un service externe
+        const image = await QRCode.toDataURL(latestQrData, { width: 300 });
+        res.writeHead(200, headers);
+        res.end(qrPage(`
+            <h2>Scanner le QR Code</h2>
+            <img src="${image}" alt="QR Code" />
+            <p>Actualisez la page si le QR code expire.</p>
+        `));
+    } catch (error) {
+        console.error('❌ Erreur lors de la génération du QR code :', error.message);
+        res.writeHead(500);
+        res.end('Erreur lors de la génération du QR code');
     }
 }).listen(3000, () => {
-    console.log('🌐 Web server is running (Port 3000). To scan QR code go to /qr');
+    console.log('🌐 Web server is running (Port 3000). To scan QR code go to /qr?token=...');
 });
 
 // Initialisation du Bot Discord
@@ -76,7 +98,10 @@ let isConnected = false;
 
 waClient.on('qr', (qr) => {
     latestQrData = qr; // Sauvegarder pour l'affichage via le web server
-    console.log('📱 QR Code généré ! Allez sur https://whabot-1.onrender.com/qr pour le scanner.');
+    console.log('📱 QR Code généré ! Allez sur /qr?token=VOTRE_CODE pour le scanner.');
+    if (!QR_ACCESS_TOKEN) {
+        console.warn('⚠️ QR_ACCESS_TOKEN non défini : la page /qr est bloquée.');
+    }
     qrcode.generate(qr, { small: true });
 });
 
